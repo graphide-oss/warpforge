@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, graphide-ci]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,7 +17,7 @@ jobs:
   changeset:
     name: Changeset
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,20 +26,42 @@ jobs:
         with:
           bun-version: 1.3.14
       - run: bun install --frozen-lockfile
-      # Advisory: a pull request without a changeset ships no release note and
-      # no version bump. That is legitimate for chores, so this never blocks.
       - name: Report pending release impact
         continue-on-error: true
         run: |
           git fetch origin "${{ github.base_ref }}"
           bun run changeset status --since "origin/${{ github.base_ref }}"
 
-  rust:
-    name: Rust daemon and protocol
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+  rust-test:
+    name: Rust daemon and protocol (tests)
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 25
     env:
-      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: root-test
+          cache-on-failure: true
+      - name: Install Linux portal dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libwayland-dev lld
+      - name: Build Rust tests
+        run: bash scripts/ci-deadline.sh 300 cargo-test-build.log cargo test --locked --no-run
+        timeout-minutes: 15
+      - name: Run Rust tests
+        run: bash scripts/ci-deadline.sh 180 cargo-test-run.log cargo test --locked
+        timeout-minutes: 5
+
+  rust-lint:
+    name: Rust daemon and protocol (fmt & clippy)
+    runs-on: graphide-linux-x64-16
+    timeout-minutes: 20
+    env:
       CARGO_PROFILE_TEST_DEBUG: "0"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -48,24 +71,18 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: root
+          shared-key: root-lint
           cache-on-failure: true
       - name: Install Linux portal dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev lld
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libwayland-dev lld
       - run: cargo fmt --all --check
-      - name: Build Rust tests
-        run: bash scripts/ci-deadline.sh 300 cargo-test-build.log cargo test --locked --no-run
-        timeout-minutes: 15
-      - name: Run Rust tests
-        run: bash scripts/ci-deadline.sh 180 cargo-test-run.log cargo test --locked
-        timeout-minutes: 5
       - run: cargo clippy --locked --all-targets -- -D warnings
 
-  desktop-web:
-    name: Desktop web
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+  desktop-web-build:
+    name: Desktop web (lint, typecheck, build)
+    runs-on: graphide-linux-x64-16
     defaults:
       run:
         working-directory: desktop
@@ -74,15 +91,49 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-desktop-${{ hashFiles('desktop/bun.lock') }}
+          restore-keys: bun-desktop-
       - run: bun install --frozen-lockfile
-      - run: bun run lint
-      - run: bun run typecheck
-      - run: bun run test
-      - run: bun run build
+      - name: Lint, typecheck, and build
+        run: |
+          set -euo pipefail
+          bun run lint &
+          P1=$!
+          bun run typecheck &
+          P2=$!
+          bun run build &
+          P3=$!
+          wait $P1 && wait $P2 && wait $P3
+
+  desktop-web-test:
+    name: Desktop web (tests ${{ matrix.shard }}/2)
+    runs-on: graphide-linux-x64-16
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-desktop-${{ hashFiles('desktop/bun.lock') }}
+          restore-keys: bun-desktop-
+      - run: bun install --frozen-lockfile
+      - run: bunx vitest run --shard=${{ matrix.shard }}/2
 
   website:
     name: Website
-    runs-on: ubuntu-22.04
+    runs-on: graphide-linux-x64-16
     defaults:
       run:
         working-directory: www
@@ -91,28 +142,48 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
-      - run: bun install --frozen-lockfile
-      # The landing page compiles the desktop app's components, and points
-      # Tailwind at the app's config — which loads its plugins from the app's
-      # own tree. Runtime imports are routed through this site's packages so
-      # the page ends up with one React; this install is for the build.
-      - name: Install the app's dependencies
-        working-directory: desktop
-        run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run lint:docs
-      # The landing page compiles components out of `desktop/src`, so this
-      # build is what notices when a refactor there reaches the website.
-      - run: bun run build
-      - run: bunx playwright install --with-deps chromium
-      # A build is not enough on its own: the app's demo mode answers an RPC it
-      # does not recognise with `{}`, so the site can keep building while the
-      # hero quietly renders nothing. This plays the run and checks it happened.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-www-${{ hashFiles('www/bun.lock', 'desktop/bun.lock') }}
+          restore-keys: bun-www-
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-www-${{ hashFiles('www/bun.lock') }}
+          restore-keys: playwright-www-
+      - name: Install dependencies in parallel
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile &
+          P1=$!
+          (cd ../desktop && bun install --frozen-lockfile) &
+          P2=$!
+          wait $P1 && wait $P2
+      - name: Typecheck, lint docs, build, and ensure Playwright in parallel
+        run: |
+          set -euo pipefail
+          bun run typecheck &
+          P1=$!
+          bun run lint:docs &
+          P2=$!
+          bun run build &
+          P3=$!
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            bunx playwright install --with-deps chromium &
+            P4=$!
+          else
+            bunx playwright install-deps chromium &
+            P4=$!
+          fi
+          wait $P1 && wait $P2 && wait $P3 && wait $P4
       - run: bun run test:demo
 
   desktop-rust:
     name: Desktop Rust
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -121,12 +192,22 @@ jobs:
           bun-version: 1.3.14
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop/src-tauri -> target
-          shared-key: desktop-linux
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> target
+          shared-key: desktop-linux-v2
+          cache-on-failure: true
+      - name: Cache apt archives for Tauri deps
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tauri-apt-cache
+          key: tauri-apt-v1-${{ runner.os }}
       - name: Install Tauri system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          mkdir -p /tmp/tauri-apt-cache/partial
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            -o dir::cache::archives=/tmp/tauri-apt-cache \
             build-essential \
             cmake \
             libappindicator3-dev \
@@ -138,6 +219,4 @@ jobs:
             libwebkit2gtk-4.1-dev \
             patchelf
       - run: bun desktop/scripts/stage-sidecar.mjs --profile debug
-      # Compiles the whole crate (a superset of `cargo check`) and runs only the
-      # dictation unit tests; replacing the check keeps whisper.cpp to one build.
       - run: "cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml dictation::"
