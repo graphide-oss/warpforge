@@ -34,7 +34,7 @@ jobs:
 
   rust-test:
     name: Rust daemon and protocol (tests)
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 25
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -59,7 +59,7 @@ jobs:
 
   rust-lint:
     name: Rust daemon and protocol (fmt & clippy)
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     timeout-minutes: 20
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -82,7 +82,7 @@ jobs:
 
   desktop-web-build:
     name: Desktop web (lint, typecheck, build)
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     defaults:
       run:
         working-directory: desktop
@@ -110,7 +110,7 @@ jobs:
 
   desktop-web-test:
     name: Desktop web (tests ${{ matrix.shard }}/2)
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     strategy:
       fail-fast: false
       matrix:
@@ -133,7 +133,7 @@ jobs:
 
   website:
     name: Website
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     defaults:
       run:
         working-directory: www
@@ -183,7 +183,7 @@ jobs:
 
   desktop-rust:
     name: Desktop Rust
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
